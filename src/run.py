@@ -1,7 +1,7 @@
 """Command-line entry point for WiTra training, evaluation and aggregation.
 
-Defaults reproduce the paper's compact configuration (depth 2, width 160,
-FFN ratio 1, eight heads, BF16/SDPA, floor-head correction for MAIN).
+Defaults reproduce WiTra (depth 2, width 160, FFN ratio 1, eight heads, BF16/SDPA).
+--config selects another configuration of the paper; see configs.py.
 """
 from __future__ import annotations
 

@@ -15,7 +15,7 @@ import pandas as pd
 
 from dataprocess import preprocessing as dp
 
-PROTOCOL_VERSION = "witra-revision-v1"
+PROTOCOL_VERSION = "witra-r3-v1"
 
 
 def canonical_json(value):
@@ -157,6 +157,7 @@ def transform_frame(frame, state):
     validate_raw(frame, dataset, state["raw_ap_names"])
     x, y, building, floor = columns(dataset)
     feature_frame = frame[state["ap_names"]].copy()
+    detected = feature_frame.to_numpy(dtype=np.float64) != state["missing_value"]
     feature_frame = dp.replace_missing_values(
         feature_frame, state["missing_value"], state["replacement_value"])
     feature_frame = dp.norm_mean_center_WAP(
@@ -172,6 +173,7 @@ def transform_frame(frame, state):
     coords = (coords_raw - [state["min_x"], state["min_y"]]) / state["max_range"]
     arrays = {
         "features": feature_frame.to_numpy(dtype=np.float32),
+        "detected": detected,
         "coords": coords.astype(np.float32), "coords_raw": coords_raw,
         "building": buildings.to_numpy(dtype=np.int64),
         "floor": floors.to_numpy(dtype=np.int64),
@@ -224,6 +226,7 @@ def augment_training(arrays, dataset, n_aug, k_neighbors=5, seed=42):
                 synthetic_id = f"synthetic:{dataset}:{len(ancestry)}"
                 item = {
                     "features": features,
+                    "detected": arrays["detected"][anchor] | arrays["detected"][neighbor],
                     "coords": (alpha * arrays["coords"][anchor]
                                + (1 - alpha) * arrays["coords"][neighbor]).astype(np.float32),
                     "coords_raw": alpha * arrays["coords_raw"][anchor]
@@ -245,7 +248,7 @@ def augment_training(arrays, dataset, n_aug, k_neighbors=5, seed=42):
 
 
 def prepare_data(dataset, data_root, output_dir, split_seed=42, aug_n=None,
-                 aug_k=5, aug_seed=42):
+                 aug_k=5, aug_seed=42, full_train=False):
     dataset = "tampere" if dataset.lower() in ("tut", "tampere") else dataset.lower()
     columns(dataset)
     destination = Path(output_dir)
@@ -253,19 +256,24 @@ def prepare_data(dataset, data_root, output_dir, split_seed=42, aug_n=None,
         raise FileExistsError(f"Output must be absent or empty: {destination}")
     n_aug = (8 if dataset == "tampere" else 0) if aug_n is None else int(aug_n)
     raw_train, raw_test, source_hashes = load_raw(dataset, data_root)
-    train_frame, val_frame, groups, train_idx, val_idx = split_raw(raw_train, dataset, split_seed)
+    if full_train:  # every official training sample is used for training; no validation partition
+        groups = raw_group_ids(raw_train, validate_raw(raw_train, dataset))
+        train_frame, train_idx, val_idx = raw_train, np.arange(len(raw_train)), np.arange(0)
+    else:
+        train_frame, val_frame, groups, train_idx, val_idx = split_raw(raw_train, dataset, split_seed)
     state = fit_state(train_frame, dataset)
     train_original = transform_frame(train_frame, state)
-    val = transform_frame(val_frame, state)
+    held_out = {} if full_train else {"val": transform_frame(val_frame, state)}
     test = transform_frame(raw_test, state)
     train, ancestry = augment_training(train_original, dataset, n_aug, aug_k, aug_seed)
-    train_ids, val_ids = set(train_original["row_id"]), set(val["row_id"])
+    val_rows = [] if full_train else held_out["val"]["row_id"].tolist()
+    train_ids, val_ids = set(train_original["row_id"]), set(val_rows)
     if train_ids & val_ids or len(train_ids | val_ids) != len(raw_train):
         raise AssertionError("Raw split IDs overlap or records were lost")
     if any(a["anchor_id"] not in train_ids or a["neighbor_id"] not in train_ids
            or a["anchor_id"] == a["neighbor_id"] for a in ancestry):
         raise AssertionError("Invalid augmentation ancestry")
-    prepared = {"train": train, "val": val, "test": test}
+    prepared = {"train": train, **held_out, "test": test}
     metadata = {
         "protocol_version": PROTOCOL_VERSION, "dataset": dataset,
         "num_features": len(state["ap_names"]),
@@ -276,7 +284,7 @@ def prepare_data(dataset, data_root, output_dir, split_seed=42, aug_n=None,
         "code_hashes": {"prepare_data.py": file_hash(__file__),
                         "dataprocess/preprocessing.py": file_hash(dp.__file__)},
         "config": {"split_seed": split_seed, "splitter": "StratifiedGroupKFold",
-                   "n_splits": 5, "validation_fold": 0, "retain_raw_duplicates": True,
+                   "n_splits": 5, "validation_fold": None if full_train else 0, "retain_raw_duplicates": True,
                    "grouping": "complete_raw_rssi_sha256_with_collision_check",
                    "norm_method": "mean_center", "aug_n": n_aug, "aug_k": aug_k,
                    "aug_seed": aug_seed, "knn_space": "normalized_features",
@@ -289,7 +297,7 @@ def prepare_data(dataset, data_root, output_dir, split_seed=42, aug_n=None,
                    "train_synthetic": len(ancestry),
                    **{name: len(arrays["row_id"]) for name, arrays in prepared.items()}},
         "splits": {"train_ids": train_original["row_id"].tolist(),
-                   "val_ids": val["row_id"].tolist(), "test_ids": test["row_id"].tolist(),
+                   "val_ids": val_rows, "test_ids": test["row_id"].tolist(),
                    "train_groups": sorted(set(groups[train_idx])),
                    "val_groups": sorted(set(groups[val_idx]))},
         "support": {name: {"outside_unit_square": int(np.any(
@@ -318,6 +326,8 @@ def main():
     parser.add_argument("--aug-seed", type=int, default=42)
     parser.add_argument("--aug-n", type=int)
     parser.add_argument("--aug-k", type=int, default=5)
+    parser.add_argument("--full-train", action="store_true",
+                        help="Train on every official training sample (no validation partition; the last epoch is used)")
     args = parser.parse_args()
     metadata = prepare_data(**vars(args))
     print(json.dumps({"marker": "PREPARE_OK", "dataset": metadata["dataset"],

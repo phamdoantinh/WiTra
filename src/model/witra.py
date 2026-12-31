@@ -93,7 +93,7 @@ class Attention(nn.Module):
         self.proj = nn.Linear(dim, dim, bias=porj_bias)
         self.proj_drop = nn.Dropout(proj_drop)
 
-    def forward(self, x):
+    def forward(self, x, valid=None):
         B, N, C = x.shape
         qkv = self.qkv(x).reshape(B, N, 3, self.num_heads, self.head_dim).permute(2, 0, 3, 1, 4)
         q, k, v = qkv.unbind(0)
@@ -101,7 +101,8 @@ class Attention(nn.Module):
         k = self.k_norm(k)
         # Scaled dot-product attention (SDPA) applies 1/sqrt(head_dim) itself.
         x = F.scaled_dot_product_attention(
-            q, k, v, dropout_p=self.attn_drop.p if self.training else 0.0)
+            q, k, v, attn_mask=None if valid is None else valid[:, None, None, :],
+            dropout_p=self.attn_drop.p if self.training else 0.0)
         x = x.transpose(1, 2).reshape(B, N, C)
         x = self.proj(x)
         x = self.proj_drop(x)
@@ -136,8 +137,8 @@ class Block(nn.Module):
         self.ls2 = layerScale(dim)
         self.drop_path2 = DropPath(drop_path) if drop_path > 0. else nn.Identity()
 
-    def forward(self, x):
-        x = x + self.drop_path1(self.ls1(self.attn(self.norm1(x))))
+    def forward(self, x, valid=None):
+        x = x + self.drop_path1(self.ls1(self.attn(self.norm1(x), valid)))
         x = x + self.drop_path2(self.ls2(self.mlp(self.norm2(x))))
         return x
 
@@ -174,21 +175,28 @@ class EnCoder(nn.Module):
             norm_layer: nn.Module = nn.LayerNorm,
             act_layer: nn.Module = nn.GELU,
             dropout: float = 0.,
+            readout: str = "three",
+            tokens: str = "dense",
     ):
         super().__init__()
+        if readout not in ("three", "single") or tokens not in ("dense", "sparse"):
+            raise ValueError((readout, tokens))
         self.input_dim = input_dim
         self.embed_dim = embed_dim
         self.depth = depth
+        self.readout, self.tokens = readout, tokens
+        self.num_task_tokens = 3 if readout == "three" else 1
 
         self.embedding = Embedding(input_dim=input_dim, embed_dim=embed_dim)
         
-        # Three task tokens: building, floor and coordinate readouts.
+        # Three task tokens (building, floor and coordinate readouts) or one shared token.
         self.cls_token_building = nn.Parameter(torch.zeros(1, 1, embed_dim))
-        self.cls_token_floor = nn.Parameter(torch.zeros(1, 1, embed_dim))
-        self.reg_token = nn.Parameter(torch.zeros(1, 1, embed_dim))
+        if readout == "three":
+            self.cls_token_floor = nn.Parameter(torch.zeros(1, 1, embed_dim))
+            self.reg_token = nn.Parameter(torch.zeros(1, 1, embed_dim))
         
-        # Learnable positional embeddings for the three task tokens and N APs.
-        self.pos_embed = nn.Parameter(torch.zeros(1, input_dim + 3, embed_dim))
+        # Learnable positional embeddings for the task tokens and N APs.
+        self.pos_embed = nn.Parameter(torch.zeros(1, input_dim + self.num_task_tokens, embed_dim))
         
         self.pos_drop = nn.Dropout(p=dropout)
 
@@ -210,8 +218,9 @@ class EnCoder(nn.Module):
     def _init_weights(self):
         nn.init.trunc_normal_(self.pos_embed, std=.02)
         nn.init.trunc_normal_(self.cls_token_building, std=.02)
-        nn.init.trunc_normal_(self.cls_token_floor, std=.02)
-        nn.init.trunc_normal_(self.reg_token, std=.02)
+        if self.readout == "three":
+            nn.init.trunc_normal_(self.cls_token_floor, std=.02)
+            nn.init.trunc_normal_(self.reg_token, std=.02)
 
         def init_weights(m):
             if isinstance(m, nn.Linear):
@@ -225,25 +234,25 @@ class EnCoder(nn.Module):
         self.apply(init_weights)
 
     def forward(self, x):
-        B = x.shape[0]
-        emb =  self.embedding(x)
-
-        cls_tokens_building = self.cls_token_building.expand(B, -1, -1)
-        cls_tokens_floor = self.cls_token_floor.expand(B, -1, -1)
-        reg_tokens = self.reg_token.expand(B, -1, -1)
-        x = torch.cat((cls_tokens_building, cls_tokens_floor, reg_tokens, emb), dim=1)
-
-        x = x + self.pos_embed
+        B, k = x.shape[0], self.num_task_tokens
+        task = (self.cls_token_building,) + ((self.cls_token_floor, self.reg_token) if k == 3 else ())
+        valid = None
+        if self.tokens == "dense":
+            x = torch.cat((*(t.expand(B, -1, -1) for t in task), self.embedding(x)), dim=1) + self.pos_embed
+        else:
+            # Packed input [B, length, 2]: normalized RSSI and AP column; column -1 is padding.
+            column = x[:, :, 1].long()
+            ap = self.embedding.proj(x[:, :, :1]) + F.embedding(column.clamp_min(0), self.pos_embed[0, k:])
+            readout = torch.cat(task, dim=1) + self.pos_embed[:, :k]
+            x = torch.cat((readout.expand(B, -1, -1), ap), dim=1)
+            valid = torch.cat((torch.ones(B, k, dtype=torch.bool, device=x.device), column >= 0), dim=1)
         x = self.pos_drop(x)
 
         for blk in self.blocks:
-            x = blk(x)
+            x = blk(x, valid)
         
         x = self.norm(x)
-        cls_building = x[:, 0]
-        cls_floor = x[:, 1]
-        reg = x[:, 2]
-        return cls_building, cls_floor, reg
+        return (x[:, 0], x[:, 1], x[:, 2]) if k == 3 else (x[:, 0], x[:, 0], x[:, 0])
 
 
 class MultiHead(nn.Module):
@@ -254,8 +263,12 @@ class MultiHead(nn.Module):
             num_floors: int,
             dropout: float = 0.,
             num_bins: int = 100,
+            conditioning: str = "attached",
     ):
         super().__init__()
+        if conditioning not in ("attached", "detached", "uniform", "none"):
+            raise ValueError(f"Unknown conditioning mode: {conditioning}")
+        self.conditioning = conditioning
         self.dim = dim
         self.num_buildings = num_buildings
         self.num_floors = num_floors
@@ -278,10 +291,10 @@ class MultiHead(nn.Module):
         )
 
         # ── Coord head: conditioned on floor soft probabilities ──────────────────
-        # Input: reg_token (dim) ++ floor_softmax (num_floors)
+        # Input: coordinate readout (dim) ++ floor input (num_floors), or the readout alone
         # Output: 2 * num_bins (logits for coordinate bin expectation)
         self.coord_head = nn.Sequential(
-            nn.Linear(dim + num_floors, dim // 2),
+            nn.Linear(dim + (0 if conditioning == "none" else num_floors), dim // 2),
             nn.LayerNorm(dim // 2),
             nn.GELU(),
             nn.Dropout(dropout),
@@ -307,10 +320,14 @@ class MultiHead(nn.Module):
         floor    = self.floor_head(cls_floor)       # [B, num_floors]  — logits
         building = self.building_head(cls_building) # [B, num_buildings] — logits
 
-        # Predicted floor probabilities condition the coordinate head; the path
+        # Predicted floor probabilities condition the coordinate head. In WiTra the path
         # is not detached, so coordinate-loss gradients reach the Floor Head.
         floor_soft = F.softmax(floor, dim=-1)             # [B, num_floors]
-        reg_cond = torch.cat([reg, floor_soft], dim=-1)
+        if self.conditioning == "detached":
+            floor_soft = floor_soft.detach()
+        elif self.conditioning == "uniform":
+            floor_soft = torch.full_like(floor_soft, 1.0 / self.num_floors)
+        reg_cond = reg if self.conditioning == "none" else torch.cat([reg, floor_soft], dim=-1)
 
         coord_logits = self.coord_head(reg_cond)  # [B, 2 * num_bins]
         coord_logits = coord_logits.view(-1, 2, self.num_bins)  # [B, 2, num_bins]
