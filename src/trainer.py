@@ -1,4 +1,4 @@
-"""Leakage-safe WiTra revision runner. Training never opens the official test NPZ.
+"""Leakage-safe WiTra runner. Training never opens the official test NPZ.
 
 Train, evaluate, and aggregate are deliberately separate commands. Existing run
 directories are never reused; a failed run keeps its manifest and error record.
@@ -27,14 +27,13 @@ from torch.utils.data import DataLoader, Dataset, get_worker_info
 
 from model.witra import Witra
 from uncertainty_weighting import BACKEND, UPSTREAM_COMMIT, UW_SOURCE, create_weighting, validate_checkpoint_weighting
-from floor_protection import FloorUpdateProtection
+from configs import CONFIGS
+import sparse_tokens
 
 
-
-PROTOCOL = "witra-direct-v1"
-DATA_PROTOCOL = "witra-revision-v1"
+PROTOCOL = "witra-r3-v1"
+DATA_PROTOCOL = "witra-r3-v1"
 ROOT = Path(__file__).resolve().parent
-VARIANT = "MAIN"  # the complete WiTra configuration reported in the paper
 METRIC_NAMES = ("mean_error_m", "median_error_m", "p90_error_m", "building_accuracy_pct", "floor_accuracy_pct")
 
 
@@ -70,7 +69,7 @@ def write_json(path, value):
 
 
 def source_hashes():
-    names = ["model/witra.py", "dataprocess/preprocessing.py", "prepare_data.py", "trainer.py", "run.py", "uncertainty_weighting.py", "floor_protection.py"]
+    names = ["model/witra.py", "dataprocess/preprocessing.py", "prepare_data.py", "trainer.py", "run.py", "uncertainty_weighting.py", "configs.py", "sparse_tokens.py"]
     names += [path.relative_to(ROOT).as_posix() for path in sorted((ROOT / "LibMTL" / "LibMTL").rglob("*.py"))]
     return {name: sha256_file(ROOT / name) for name in names}
 
@@ -122,8 +121,13 @@ def resolve_config(args, metadata):
     dataset = metadata["dataset"]
     if dataset not in ("uji", "uts", "tampere"):
         raise ValueError(f"Unknown prepared dataset: {dataset}")
+    # Data prepared with --full-train have no validation partition.
+    full_train = metadata["config"]["validation_fold"] is None
+    name = values.get("config", "WiTra")
+    if name not in CONFIGS:
+        raise ValueError(f"Unknown configuration: {name}")
     config = {
-        "protocol": PROTOCOL, "dataset": dataset, "variant": VARIANT,
+        "protocol": PROTOCOL, "dataset": dataset, "variant": name, **CONFIGS[name],
         "seed": int(values.get("seed", 42)), "epochs": int(values.get("epochs", 300)),
         # Paper settings: UJIIndoorLoc 8e-4/32, UTS 1e-4/32, TUT 1e-4/16.
         "batch_size": int({"uji": 32, "uts": 32, "tampere": 16}[dataset] if values.get("batch_size") is None else values["batch_size"]), "num_workers": int(values.get("num_workers", 0)),
@@ -132,8 +136,6 @@ def resolve_config(args, metadata):
         "weight_decay": float(values.get("weight_decay", 0.01)),
         "precision": values.get("precision", "bf16"), "device": values.get("device", "cuda"),
         "attention_backend": "sdpa",
-        "conditioning_update": "floor-protect",
-        "conditioning_update_state_policy": "main_adamw_moments_projected_floor_displacement_v1",
         "floor_focal_gamma": float(values.get("floor_focal_gamma", 2.0)),
         "feature_noise_std": float(values.get("rssi_noise_std", 0.03)),
         "feature_drop_rate": float(values.get("wap_drop_rate", 0.30)),
@@ -144,10 +146,11 @@ def resolve_config(args, metadata):
                   "qkv_bias": False, "qk_norm": True, "proj_bias": True},
         "optimizer": "AdamW", "scheduler": "CosineAnnealingLR", "scheduler_eta_min": 0.0,
         "gradient_clip_model_norm": 1.0, "uw_initial_log_scale": -0.5,
-        "selection": "min_validation_mean_2d_error_m", "selection_tie_break": "earliest_epoch",
+        "selection": "last_epoch" if full_train else "min_validation_mean_2d_error_m",
+        "selection_tie_break": "none" if full_train else "earliest_epoch",
         "active_tasks": list(metadata["active_tasks"]), "prepared_hash": metadata["prepared_hash"],
         "deterministic_algorithms": True,
-        "weighting_backend": BACKEND,
+        "weighting_backend": "equal_sum" if CONFIGS[name]["loss_weighting"] == "equal" else BACKEND + ("+PCGrad" if CONFIGS[name]["projection"] == "pcgrad" else ""),
         "libmtl_upstream_commit": UPSTREAM_COMMIT,
     }
     if metadata["transform"]["norm_method"] != "mean_center":
@@ -195,18 +198,18 @@ def build_model(metadata, config):
             "porj_bias": m["proj_bias"], "attn_drop": m["dropout"], "proj_drop": m["dropout"]}
     encoder = {"input_dim": metadata["num_features"], "embed_dim": m["embed_dim"], "depth": m["depth"],
                "block_cfg": {"mlp_ratio": m["mlp_ratio"], "attn_cfg": attn},
-               "dropout": m["dropout"]}
+               "dropout": m["dropout"], "readout": config["readout"], "tokens": config["tokens"]}
     head = {"dim": m["embed_dim"], "num_buildings": metadata["num_buildings"],
             "num_floors": metadata["num_floors"], "dropout": m["dropout"],
-            "num_bins": m["num_bins"]}
+            "num_bins": m["num_bins"], "conditioning": config["conditioning"]}
     model = Witra(encoder, head)
     return model
 
 
 class PreparedDataset(Dataset):
-    def __init__(self, path, training=False, noise_std=0.03, drop_rate=0.30, seed=42):
+    def __init__(self, path, training=False, noise_std=0.03, drop_rate=0.30, seed=42, tokens="dense", ap_masking="zero"):
         with np.load(path, allow_pickle=False) as archive:
-            self.data = {key: archive[key].copy() for key in ("features", "coords", "coords_raw", "building", "floor", "row_id")}
+            self.data = {key: archive[key].copy() for key in ("features", "detected", "coords", "coords_raw", "building", "floor", "row_id")}
         n = len(self.data["row_id"])
         if n == 0 or any(len(array) != n for array in self.data.values()):
             raise ValueError("Empty partition or inconsistent array lengths")
@@ -221,6 +224,11 @@ class PreparedDataset(Dataset):
                 raise ValueError(f"Non-finite prepared {key}")
         if any(self.data[key].dtype.kind not in "iu" for key in ("building", "floor")):
             raise ValueError("Class labels must be integers")
+        if self.data["detected"].dtype != np.bool_ or self.data["detected"].shape != self.data["features"].shape:
+            raise ValueError("Invalid detected-AP mask")
+        if tokens == "sparse" and not training:
+            self.data = sparse_tokens.sort_by_length(self.data)
+        self.tokens, self.ap_masking = tokens, ap_masking
         self.training, self.noise_std, self.drop_rate = training, noise_std, drop_rate
         self.generator = torch.Generator().manual_seed(seed)
 
@@ -229,9 +237,12 @@ class PreparedDataset(Dataset):
 
     def __getitem__(self, index):
         features = torch.from_numpy(self.data["features"][index].copy()).float()
-        if self.training:
+        if self.tokens == "sparse":
+            features = sparse_tokens.pack(features, self.data["detected"][index], self.training, self.ap_masking,
+                                          self.noise_std, self.drop_rate, self.generator)
+        elif self.training:
             # This intentionally preserves the legacy FEATURE-space regularizer.
-            # Positive normalized features are not a physical raw heard-AP mask.
+            # Weak detected APs can also have the value zero (see the paper).
             active = features > 0
             if self.noise_std:
                 noise = torch.randn(features.shape, generator=self.generator) * self.noise_std
@@ -253,9 +264,15 @@ def _seed_worker(worker_id):
     info.dataset.generator.manual_seed(info.seed)
 
 
-def make_loader(npz_path, batch_size, seed, num_workers=0, training=False, noise_std=0.03, drop_rate=0.30):
-    dataset = PreparedDataset(npz_path, training, noise_std, drop_rate, seed)
+def make_loader(npz_path, config, training=False):
+    batch_size, seed, num_workers = config["batch_size"], config["seed"], config["num_workers"]
+    dataset = PreparedDataset(npz_path, training, config["feature_noise_std"], config["feature_drop_rate"], seed,
+                              config["tokens"], config["ap_masking"])
     generator = torch.Generator().manual_seed(seed)
+    if config["tokens"] == "sparse":
+        buckets = sparse_tokens.LengthBuckets(dataset.data["detected"].sum(1).tolist(), batch_size, seed, training)
+        return DataLoader(dataset, batch_sampler=buckets, collate_fn=sparse_tokens.collate, num_workers=num_workers,
+                          generator=generator, worker_init_fn=_seed_worker, pin_memory=torch.cuda.is_available())
     return DataLoader(dataset, batch_size=batch_size, shuffle=training, num_workers=num_workers,
                       generator=generator, worker_init_fn=_seed_worker, drop_last=False,
                       persistent_workers=False, pin_memory=torch.cuda.is_available())
@@ -278,9 +295,11 @@ def task_losses(outputs, batch, gamma=2.0):
             "building": F.cross_entropy(building.float(), batch["building"]), "floor": floor_loss}
 
 
-def task_objective(losses, active_tasks, log_scales):
+def task_objective(losses, active_tasks, log_scales=None):
     # Reporting/reference scalar. UW training calls actual LibMTL.UW.backward.
     values = torch.stack([losses[name] for name in active_tasks])
+    if log_scales is None:
+        return values.sum()
     if log_scales.shape != values.shape:
         raise ValueError("UW scale count must equal the number of active tasks")
     return (0.5 * torch.exp(-log_scales) * values + 0.5 * log_scales).sum()
@@ -355,7 +374,7 @@ def _software(device):
 
 
 def save_best_checkpoint(directory, checkpoint, is_best):
-    """Keep only the validation-selected checkpoint as best.pt."""
+    """Keep only the selected checkpoint as best.pt."""
     if not is_best:
         return None
     directory = Path(directory).resolve()
@@ -370,7 +389,8 @@ def train(args):
     metadata = load_metadata(prepared)
     config = resolve_config(args, metadata)
     device = validate_device(config["device"], config["precision"])
-    for partition in ("train.npz", "val.npz"):
+    full_train = config["selection"] == "last_epoch"
+    for partition in ("train.npz",) if full_train else ("train.npz", "val.npz"):
         verify_artifact(prepared, metadata, partition)
     directory = run_path(args.output_root, metadata["dataset"], config["variant"], config["seed"]).resolve()
     directory.mkdir(parents=True, exist_ok=False)
@@ -390,20 +410,19 @@ def train(args):
         model = build_model(metadata, config).to(device)
         manifest["model_parameters"] = sum(parameter.numel() for parameter in model.parameters())
         write_json(directory / "manifest.json", manifest)
-        train_loader = make_loader(prepared / "train.npz", config["batch_size"], config["seed"], config["num_workers"],
-                                   True, config["feature_noise_std"], config["feature_drop_rate"])
-        val_loader = make_loader(prepared / "val.npz", config["batch_size"], config["seed"], config["num_workers"])
+        train_loader = make_loader(prepared / "train.npz", config, training=True)
         _check_partition(train_loader, metadata)
-        _check_partition(val_loader, metadata)
-        if set(train_loader.dataset.data["row_id"]) & set(val_loader.dataset.data["row_id"]):
-            raise ValueError("Training and validation row IDs overlap")
-        weighting = create_weighting(config, device)
-        log_scales = weighting.loss_scale
+        if not full_train:
+            val_loader = make_loader(prepared / "val.npz", config)
+            _check_partition(val_loader, metadata)
+            if set(train_loader.dataset.data["row_id"]) & set(val_loader.dataset.data["row_id"]):
+                raise ValueError("Training and validation row IDs overlap")
+        weighting = create_weighting(config, device, model)
+        log_scales = None if weighting is None else weighting.loss_scale
         print(f"MTL_BACKEND={config['weighting_backend']} ACTIVE_TASKS={config['active_tasks']} SOURCE={UW_SOURCE}", flush=True)
         # UW log-scales form a separate group and are not gradient-clipped.
-        groups = [{"params": model.parameters()}, {"params": [log_scales]}]
+        groups = [{"params": model.parameters()}] + ([] if log_scales is None else [{"params": [log_scales]}])
         optimizer = torch.optim.AdamW(groups, lr=config["lr"], weight_decay=config["weight_decay"])
-        protection = FloorUpdateProtection(model.multihead.floor_head, optimizer, config['gradient_clip_model_norm'])
         scheduler = torch.optim.lr_scheduler.CosineAnnealingLR(optimizer, T_max=config["epochs"], eta_min=0.0)
         history, best_error, selected_epoch = [], math.inf, None
         for epoch in range(1, config["epochs"] + 1):
@@ -413,8 +432,6 @@ def train(args):
             # Match Python float accumulation in float64, transferring logs once per epoch.
             totals = torch.zeros(len(loss_names), dtype=torch.float64, device=device)
             n_samples = 0
-            uw_backward_calls = 0
-            protection_totals = torch.zeros(6, dtype=torch.float64, device=device)
             lr = float(optimizer.param_groups[0]["lr"])
             for batch in train_loader:
                 batch = {key: value.to(device, non_blocking=True) if key in ("features", "coords", "building", "floor") else value
@@ -427,36 +444,31 @@ def train(args):
                     total = objective
                 logged_losses = torch.stack([losses[name].detach() for name in loss_names[:-1]] + [total.detach()])
                 _finite(logged_losses, "training losses/objective")
-                # Algorithm 1: floor-loss gradient, UW backward, reference step,
-                # clipping, main AdamW step, then the floor-head correction.
-                floor_gradient = protection.floor_gradient(losses['floor'])
-                floor_coefficient = 0.5 * torch.exp(-log_scales.detach()[config['active_tasks'].index('floor')])
-                weighting.backward(torch.stack([losses[name].float() for name in config["active_tasks"]]))
-                uw_backward_calls += 1
-                protection.prepare_reference(floor_gradient, floor_coefficient)
+                if weighting is None:
+                    total.backward()
+                else:
+                    weighting.backward(torch.stack([losses[name].float() for name in config["active_tasks"]]))
                 torch.nn.utils.clip_grad_norm_(model.parameters(), config["gradient_clip_model_norm"], error_if_nonfinite=True)
-                _finite(log_scales.grad, "UW gradient")
+                if log_scales is not None:
+                    _finite(log_scales.grad, "UW gradient")
                 optimizer.step()
-                protection_totals += protection.apply()
-                _finite(log_scales, "UW scales")
+                if log_scales is not None:
+                    _finite(log_scales, "UW scales")
                 count = len(batch["features"])
                 totals += logged_losses.double() * count
                 n_samples += count
             if n_samples != len(train_loader.dataset):
                 raise RuntimeError("Training loader did not visit every prepared record")
-            val_metrics, _ = predict(model, val_loader, metadata, device, config["precision"])
+            val_metrics = None if full_train else predict(model, val_loader, metadata, device, config["precision"])[0]
             scheduler.step()
             mean_losses = {name: value / n_samples for name, value in zip(loss_names, totals.cpu().tolist())}
             row = {"epoch": epoch, "lr": lr, "train_losses": mean_losses,
                    "validation": val_metrics, "elapsed_seconds": time.perf_counter() - epoch_start,
-                   "uw_log_scales": log_scales.detach().cpu().tolist(),
-                   "weighting_backend": config["weighting_backend"], "uw_backward_calls": uw_backward_calls}
-            probes, adjusted, skipped, gap, margin, norm = protection_totals.cpu().tolist()
-            row['floor_protection'] = {'steps': int(probes), 'adjusted_steps': int(adjusted),
-                'skipped_tiny_floor_gradient': int(skipped), 'mean_positive_reference_gap': gap/probes,
-                'mean_realized_reference_margin': margin/probes, 'mean_correction_norm': norm/probes,
-                'state_policy': config['conditioning_update_state_policy']}
-            if val_metrics["mean_error_m"] < best_error:
+                   "uw_log_scales": None if log_scales is None else log_scales.detach().cpu().tolist(),
+                   "weighting_backend": config["weighting_backend"]}
+            if full_train:
+                selected_epoch = config["epochs"]
+            elif val_metrics["mean_error_m"] < best_error:
                 best_error, selected_epoch = val_metrics["mean_error_m"], epoch
             checkpoint = {"protocol": PROTOCOL, "run_id": run_id, "config_hash": manifest["config_hash"],
                               "code_hashes": manifest["code_hashes"], "prepared_hash": metadata["prepared_hash"],
@@ -465,8 +477,8 @@ def train(args):
                               "selection": config["selection"], "validation_metrics": val_metrics,
                               "model_state_dict": model.state_dict(), "optimizer_state_dict": optimizer.state_dict(),
                               "scheduler_state_dict": scheduler.state_dict(),
-                              "weighting_state_dict": {name: value.detach().cpu() for name, value in weighting.state_dict().items()},
-                              "uw_log_scales": log_scales.detach().cpu()}
+                              "weighting_state_dict": None if weighting is None else {name: value.detach().cpu() for name, value in weighting.state_dict().items()},
+                              "uw_log_scales": None if log_scales is None else log_scales.detach().cpu()}
             row["checkpoint_file"] = save_best_checkpoint(directory, checkpoint, selected_epoch == epoch)
             row["elapsed_seconds"] = time.perf_counter() - epoch_start
             row["is_selected_checkpoint"] = selected_epoch == epoch
@@ -543,7 +555,7 @@ def evaluate(args):
     model.load_state_dict(checkpoint["model_state_dict"], strict=True)
     # This is the first point at which test.npz is opened by the runner.
     verify_artifact(prepared, metadata, "test.npz")
-    loader = make_loader(prepared / "test.npz", config["batch_size"], config["seed"], config["num_workers"])
+    loader = make_loader(prepared / "test.npz", config)
     metrics, arrays = predict(model, loader, metadata, device, config["precision"])
     predictions = directory / "predictions.csv"
     temporary = directory / "predictions.csv.tmp"
@@ -581,7 +593,8 @@ def _mean_sd(values):
 
 
 def aggregate(args):
-    """Mean and sample SD of MAIN test metrics across training seeds."""
+    """Mean and sample SD of the test metrics of one configuration across training seeds."""
+    variant = args.config
     if len(set(args.seeds)) != len(args.seeds) or len(set(args.datasets)) != len(args.datasets):
         raise ValueError("Expected dataset/seed lists must not contain duplicates")
     output = Path(args.output).resolve()
@@ -591,9 +604,9 @@ def aggregate(args):
     for dataset in args.datasets:
         reference_config, reference_prepared, grid = None, None, {}
         for seed in args.seeds:
-            directory, manifest = _load_completed_run(run_path(args.output_root, dataset, VARIANT, seed))
+            directory, manifest = _load_completed_run(run_path(args.output_root, dataset, variant, seed))
             config = manifest["config"]
-            if (config["dataset"], config["variant"], config["seed"]) != (dataset, VARIANT, seed):
+            if (config["dataset"], config["variant"], config["seed"]) != (dataset, variant, seed):
                 raise ValueError("Run path and manifest identity disagree")
             # Every setting except the RNG seed must match across seeds.
             shared = {key: value for key, value in config.items() if key not in ("seed", "prepared_hash")}
@@ -606,7 +619,7 @@ def aggregate(args):
             elif shared != reference_config or data_signature != reference_prepared:
                 raise ValueError("Runs do not share the same dataset/split/training protocol")
             result = read_json(directory / "metrics.json")
-            if (result.get("protocol"), result.get("dataset"), result.get("variant"), result.get("seed")) != (PROTOCOL, dataset, VARIANT, seed):
+            if (result.get("protocol"), result.get("dataset"), result.get("variant"), result.get("seed")) != (PROTOCOL, dataset, variant, seed):
                 raise ValueError("Evaluation identity/protocol mismatch")
             if result["test"].get("n_samples") != prepared_metadata["counts"]["test"]:
                 raise ValueError("Evaluation test row count differs from prepared data")
@@ -624,7 +637,7 @@ def aggregate(args):
         summaries.append({"dataset": dataset, "metrics": {
             name: _mean_sd([grid[seed]["test"][name] for seed in args.seeds]) for name in METRIC_NAMES}})
     result = {"protocol": PROTOCOL, "created_utc": utc_now(),
-              "expected_grid": {"datasets": args.datasets, "seeds": args.seeds},
+              "configuration": variant, "expected_grid": {"datasets": args.datasets, "seeds": args.seeds},
               "n_expected": len(args.datasets) * len(args.seeds), "n_completed": len(records),
               "interpretation": "Mean and sample SD across per-seed metrics; no ensemble and no sample-times-seed independence assumption.",
               "runs": records, "summary": summaries}
@@ -637,9 +650,10 @@ def aggregate(args):
 def parser():
     p = argparse.ArgumentParser(description=__doc__)
     sub = p.add_subparsers(dest="command", required=True)
-    t = sub.add_parser("train", help="Train using prepared train and validation partitions only")
+    t = sub.add_parser("train", help="Train on the prepared training partition; the test partition is not opened")
     t.add_argument("--prepared", required=True)
     t.add_argument("--output-root", required=True)
+    t.add_argument("--config", choices=CONFIGS, default="WiTra", help="Configuration of the paper (configs.py)")
     t.add_argument("--seed", type=int, default=42)
     t.add_argument("--epochs", type=int, default=300)
     t.add_argument("--batch-size", type=int, help="Default: UJI/UTS 32, TUT 16")
@@ -663,6 +677,7 @@ def parser():
     e.add_argument("--device", help="Execution device override; training precision is preserved")
     a = sub.add_parser("aggregate", help="Summarize the test metrics of completed seeds")
     a.add_argument("--output-root", required=True)
+    a.add_argument("--config", choices=CONFIGS, default="WiTra")
     a.add_argument("--datasets", nargs="+", choices=("uji", "uts", "tampere"), required=True)
     a.add_argument("--seeds", nargs="+", type=int, required=True)
     a.add_argument("--output", required=True)
