@@ -1,10 +1,10 @@
-"""Variable-length input that contains only the detected APs (configurations S and SR).
+"""Variable-length input that contains only the detected APs of each fingerprint.
 
 Every sample is packed as [length, 2]: normalized RSSI and AP column index.
 Batches group samples of similar length; padding has index -1 and is masked in
-attention. In S, a masked AP keeps its token with value zero. In SR, the token of
-each detected AP is deleted with the same probability, so a masked AP cannot be
-distinguished from an undetected one.
+attention. During training, the token of each detected AP is deleted with a fixed
+probability, so a masked AP cannot be distinguished from an undetected one. In
+configuration C, a masked AP keeps its token with value zero instead.
 """
 import math
 

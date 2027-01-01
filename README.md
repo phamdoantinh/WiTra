@@ -1,11 +1,12 @@
 # WiTra: A Compact Transformer for Hierarchical WiFi Indoor Localization
 
 WiTra jointly predicts building, floor and 2D coordinates from a WiFi RSSI
-fingerprint. Each retained access point (AP) becomes one token; three
-task-specific readout tokens pass through a shared Transformer encoder, and the
-predicted floor probabilities condition an expectation-based coordinate
-decoder. Uncertainty weighting balances the task losses. A sparse variant (SR)
-tokenizes only the detected APs of each fingerprint.
+fingerprint. Only the access points (APs) detected in a scan become tokens, so
+the arithmetic cost follows the scan and not the AP vocabulary of the site.
+Three task-specific readout tokens pass through the shared Transformer encoder
+with them, and the predicted floor probabilities condition an expectation-based
+coordinate decoder. Uncertainty weighting balances the task losses. During
+training, the token of each detected AP is removed with probability 0.30.
 
 This repository contains the code for the revised manuscript submitted to
 *Results in Engineering*: data preparation, the model, training, evaluation and
@@ -19,8 +20,8 @@ all configurations reported in the paper.
 src/
   run.py                  command-line entry point (train / evaluate / aggregate)
   trainer.py              training, validation-selected evaluation, aggregation
-  configs.py              configurations of the ablation study
-  sparse_tokens.py        variable-length input with detected APs only (S, SR)
+  configs.py              configurations of the ablation study (labels of the paper)
+  sparse_tokens.py        variable-length input with detected APs only
   uncertainty_weighting.py LibMTL uncertainty weighting and PCGrad (bundled, MIT license)
   prepare_data.py         splits, training-fitted preprocessing, TUT augmentation, detected-AP masks
   model/witra.py          embedding, encoder, task heads
@@ -85,29 +86,29 @@ export WITRA_RUNS="$PWD/runs"
 bash src/scripts/run.sh train uji 42            # dataset, seed [width]
 bash src/scripts/run.sh test  uji 42
 bash src/scripts/run.sh train uts 43 40         # embedding width 40
-bash src/scripts/run.sh train uts 42 160 SR     # sparse variant with AP removal
-bash src/scripts/run.sh test  uts 42 160 SR
+bash src/scripts/run.sh train uts 42 160 D      # configuration D of the paper
+bash src/scripts/run.sh test  uts 42 160 D
 ```
 
 Repeat for seeds 42, 43 and 44 and for `uji`, `uts` and `tampere`. Widths are
 160, 64 and 40. The last argument selects a configuration of the paper:
 
-| Name | Difference from WiTra |
-|---|---|
-| `WiTra` | none (default) |
-| `C` | no coordinate-loss gradient through the floor input |
-| `D` | constant floor input 1/F |
-| `E` | shared-readout baseline: one token, no floor input, equal loss weights |
-| `E_UW` | E with uncertainty weighting |
-| `E_CONST` | E with the constant floor input |
-| `F` | equal loss weights |
-| `G` | one shared readout token |
-| `H` | equal loss weights and one shared token |
-| `S` | tokens for detected APs only; masked APs are set to zero in training |
-| `SR` | tokens for detected APs only; in training, each of them is removed with probability 0.30 |
-| `PCGRAD` | PCGrad on the encoder and the floor head |
+| Name | Label in the paper | Difference from WiTra |
+|---|---|---|
+| `WiTra` | A | none (default) |
+| `B` | B | one token for each retained AP, detected or not; masked APs are set to zero in training |
+| `C` | C | masked APs keep a token with value zero in training |
+| `D` | D | equal loss weights |
+| `E` | E | one shared readout token |
+| `F` | F | no coordinate-loss gradient through the floor input |
+| `G` | G | constant floor input 1/F |
+| `H` | H | equal loss weights and one shared readout token |
+| `I` | I | baseline: equal loss weights, one shared readout token, no floor input |
+| `J` | J | I with uncertainty weighting |
+| `K` | K | I with the constant floor input |
+| `B_PCGRAD` | PCGrad | B with PCGrad on the encoder and the floor head |
 
-The rows "SR, full training set" of the comparison tables use all official
+The rows "WiTra (full training)" of the comparison tables use all official
 training samples:
 
 ```bash
@@ -115,8 +116,8 @@ cd src
 python prepare_data.py --dataset tampere --data-root "$WITRA_DATA_ROOT" \
   --output-dir "$WITRA_PREPARED_ROOT/tampere_full" --full-train
 python run.py train --prepared "$WITRA_PREPARED_ROOT/tampere_full" \
-  --output-root "$WITRA_RUNS/full" --config SR --seed 42
-python run.py evaluate --run-dir "$WITRA_RUNS/full/tampere/SR/seed_42"
+  --output-root "$WITRA_RUNS/full" --config WiTra --seed 42
+python run.py evaluate --run-dir "$WITRA_RUNS/full/tampere/WiTra/seed_42"
 ```
 
 Mean and sample standard deviation across seeds:
